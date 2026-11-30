@@ -1,597 +1,357 @@
-#!/usr/bin/env python3
-"""
+from kivy.config import Config
+Config.set("input", "mouse", "mouse,multitouch_on_demand")
 
-Run:
-    termux-wake-lock          # keeps Termux alive with the screen off
-    python musicapp.py        # then open http://localhost:8080 in Chrome
-
-or for different port: python musicapp.py 9000  
-"""
 import json
-import mimetypes
-import os
-import re
-import shutil
-import sqlite3
-import sys
-import threading
-import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from oscpy.server import OSCThreadServer
+from oscpy.client import OSCClient
+from kivy.clock import Clock
+from kivy.utils import platform
+from kivymd.app import MDApp
+from kivymd.uix.screen import MDScreen
+from kivymd.uix.boxlayout import MDBoxLayout
+from kivymd.uix.list import TwoLineAvatarIconListItem, OneLineAvatarIconListItem, IconLeftWidget, IconRightWidget, MDList
+from kivymd.uix.textfield import MDTextField
+from kivymd.uix.button import MDRaisedButton, MDIconButton, MDFlatButton
+from kivymd.uix.label import MDLabel
+from kivymd.uix.tab import MDTabs, MDTabsBase
+from kivymd.uix.scrollview import MDScrollView
+from kivymd.uix.progressbar import MDProgressBar
+from kivymd.uix.slider import MDSlider
+from kivymd.uix.dialog import MDDialog
+from backend import MusicBackend
 
-try:
-    import yt_dlp
-except ImportError:
-    sys.exit("yt-dlp is missing. Run:  pip install yt-dlp")
-
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
-DATA_DIR = os.path.join(os.path.expanduser("~"), "musicapp")
-MUSIC_DIR = os.path.join(DATA_DIR, "downloads")
-DB_PATH = os.path.join(DATA_DIR, "library.db")
-HAS_FFMPEG = shutil.which("ffmpeg") is not None
-os.makedirs(MUSIC_DIR, exist_ok=True)
-
-LOCK = threading.Lock()
-JOBS = {}  # job_id -> {title, status, progress, error}
+if platform != "android":
+    import pygame
+    pygame.mixer.init()
 
 
-# ----------------------------------------------------------------- database
-def db(sql, args=(), commit=False):
-    with LOCK:
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            rows = conn.execute(sql, args).fetchall()
-            if commit:
-                conn.commit()
-            return rows
-        finally:
-            conn.close()
+class Tab(MDBoxLayout, MDTabsBase):
+    pass
 
 
-def init_db():
-    db("CREATE TABLE IF NOT EXISTS tracks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, artist TEXT, filepath TEXT UNIQUE, duration INTEGER DEFAULT 180)", commit=True)
-    db("CREATE TABLE IF NOT EXISTS playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE)", commit=True)
-    db("CREATE TABLE IF NOT EXISTS playlist_tracks (playlist_id INTEGER, track_id INTEGER, UNIQUE(playlist_id, track_id))", commit=True)
+# The custom tab widget keeps every section of the app using the same base layout,
+# which makes it easier to add new tabs without repeating the same styling boilerplate.
+class MusicApp(MDApp):
+    def build(self):
+        self.theme_cls.theme_style = "Dark"
+        self.theme_cls.primary_palette = "Teal"
+        self.backend = MusicBackend(self.user_data_dir)
 
+        self.queue = []
+        self.current_index = -1
+        self.is_playing = False
+        self.track_duration = 1
+        self.seek_offset = 0
+        self.is_seeking = False
+        self.dialog = None
 
-def track_dicts(rows):
-    return [
-        {"id": r[0], "title": r[1], "artist": r[2] or "Offline", "duration": r[4]}
-        for r in rows if r[3] and os.path.exists(r[3])
-    ]
+        # The app listens for playback updates from the Android-side service so the UI can
+        # reflect changes like track progress, next/previous actions, and play/pause toggles.
+        self.osc_client = OSCClient("127.0.0.1", 3000)
+        self.osc_server = OSCThreadServer()
+        self.osc_server.listen(address="127.0.0.1", port=3001, default=True)
+        self.osc_server.bind(b"/progress", self.on_service_progress)
+        self.osc_server.bind(b"/next", lambda: Clock.schedule_once(lambda dt: self.play_next()))
+        self.osc_server.bind(b"/prev", lambda: Clock.schedule_once(lambda dt: self.play_prev()))
+        self.osc_server.bind(b"/toggle", lambda: Clock.schedule_once(lambda dt: self.toggle_playback()))
 
+        # The app is organized into a single vertical shell with three primary views:
+        # the local library, playlist management, and a search/download workflow.
+        root = MDScreen()
+        main_layout = MDBoxLayout(orientation="vertical")
+        self.tabs = MDTabs()
 
-def get_library():
-    return track_dicts(db("SELECT id, title, artist, filepath, duration FROM tracks ORDER BY id DESC"))
+        # Library Tab
+        self.library_tab = Tab(title="Library", orientation="vertical", padding="10dp")
+        lib_scroll = MDScrollView()
+        self.library_list = MDList()
+        lib_scroll.add_widget(self.library_list)
+        self.library_tab.add_widget(lib_scroll)
 
+        # Playlists Tab
+        self.playlist_tab = Tab(title="Playlists", orientation="vertical", padding="10dp", spacing="8dp")
+        pl_top = MDBoxLayout(size_hint_y=None, height="48dp", spacing="8dp")
+        self.pl_title_label = MDLabel(text="Your Playlists", bold=True)
+        new_pl_btn = MDRaisedButton(text="+ New", on_release=self.show_create_playlist_dialog)
+        self.back_pl_btn = MDIconButton(icon="arrow-left", opacity=0, disabled=True, on_release=lambda x: self.load_playlists())
+        pl_top.add_widget(self.back_pl_btn)
+        pl_top.add_widget(self.pl_title_label)
+        pl_top.add_widget(new_pl_btn)
+        pl_scroll = MDScrollView()
+        self.playlist_list = MDList()
+        pl_scroll.add_widget(self.playlist_list)
+        self.playlist_tab.add_widget(pl_top)
+        self.playlist_tab.add_widget(pl_scroll)
+        # Search Tab
+        self.search_tab = Tab(title="Search", orientation="vertical", padding="10dp", spacing="8dp")
+        search_box = MDBoxLayout(size_hint_y=None, height="56dp", spacing="8dp")
+        self.search_input = MDTextField(hint_text="Song or artist...", mode="rectangle")
+        search_btn = MDRaisedButton(text="Search", pos_hint={"center_y": 0.5}, on_release=self.start_search)
+        search_box.add_widget(self.search_input)
+        search_box.add_widget(search_btn)
+        self.status_label = MDLabel(text="Ready.", size_hint_y=None, height="22dp", theme_text_color="Secondary")
+        self.progress_bar = MDProgressBar(value=0, size_hint_y=None, height="4dp")
+        search_scroll = MDScrollView()
+        self.search_list = MDList()
+        search_scroll.add_widget(self.search_list)
+        self.search_tab.add_widget(search_box)
+        self.search_tab.add_widget(self.status_label)
+        self.search_tab.add_widget(self.progress_bar)
+        self.search_tab.add_widget(search_scroll)
 
-def get_playlists():
-    return [{"id": r[0], "name": r[1]} for r in db("SELECT id, name FROM playlists ORDER BY name")]
+        self.tabs.add_widget(self.library_tab)
+        self.tabs.add_widget(self.playlist_tab)
+        self.tabs.add_widget(self.search_tab)
+        main_layout.add_widget(self.tabs)
 
+        # Bottom Player Bar
+        player_card = MDBoxLayout(orientation="vertical", size_hint_y=None, height="115dp", padding=("14dp", "6dp"), md_bg_color=(0.12, 0.12, 0.12, 1))
+        self.now_playing_label = MDLabel(text="No track selected", shorten=True, bold=True, size_hint_y=None, height="24dp")
 
-def get_playlist_tracks(pid):
-    q = ("SELECT t.id, t.title, t.artist, t.filepath, t.duration FROM tracks t "
-         "JOIN playlist_tracks pt ON t.id = pt.track_id WHERE pt.playlist_id = ?")
-    return track_dicts(db(q, (pid,)))
+        slider_row = MDBoxLayout(size_hint_y=None, height="30dp", spacing="8dp")
+        self.time_elapsed_lbl = MDLabel(text="0:00", size_hint_x=None, width="40dp", font_style="Caption")
+        self.seek_slider = MDSlider(min=0, max=100, value=0)
+        self.seek_slider.bind(on_touch_down=self.on_slider_down, on_touch_up=self.on_slider_up)
+        self.time_total_lbl = MDLabel(text="0:00", size_hint_x=None, width="40dp", font_style="Caption")
+        slider_row.add_widget(self.time_elapsed_lbl)
+        slider_row.add_widget(self.seek_slider)
+        slider_row.add_widget(self.time_total_lbl)
 
+        controls_row = MDBoxLayout(size_hint_y=None, height="44dp", spacing="24dp", adaptive_width=True, pos_hint={"center_x": 0.5})
+        controls_row.add_widget(MDIconButton(icon="skip-previous", on_release=lambda x: self.play_prev()))
+        self.play_pause_btn = MDIconButton(icon="play-circle", icon_size="36sp", on_release=self.toggle_playback)
+        controls_row.add_widget(self.play_pause_btn)
+        controls_row.add_widget(MDIconButton(icon="skip-next", on_release=lambda x: self.play_next()))
 
-def create_playlist(name):
-    if name.strip():
-        db("INSERT OR IGNORE INTO playlists (name) VALUES (?)", (name.strip(),), commit=True)
+        player_card.add_widget(self.now_playing_label)
+        player_card.add_widget(slider_row)
+        player_card.add_widget(controls_row)
+        main_layout.add_widget(player_card)
+        root.add_widget(main_layout)
 
+        self.load_library()
+        self.load_playlists()
+        if platform != "android":
+            Clock.schedule_interval(self.update_pc_progress, 0.5)
+        return root
 
-def delete_playlist(pid):
-    db("DELETE FROM playlist_tracks WHERE playlist_id = ?", (pid,), commit=True)
-    db("DELETE FROM playlists WHERE id = ?", (pid,), commit=True)
+    def load_library(self):
+        self.library_list.clear_widgets()
+        tracks = self.backend.get_library()
+        for idx, (tid, title, artist, filepath, dur) in enumerate(tracks):
+            item = TwoLineAvatarIconListItem(
+                text=title,
+                secondary_text=artist or "Offline",
+                on_release=lambda x, q=tracks, i=idx: self.start_queue(q, i),
+            )
+            item.add_widget(IconLeftWidget(icon="music-note"))
+            menu_btn = IconRightWidget(
+                icon="dots-vertical",
+                on_release=lambda x, t_id=tid, t_title=title, fp=filepath: self.show_track_options(t_id, t_title, fp),
+            )
+            item.add_widget(menu_btn)
+            self.library_list.add_widget(item)
 
+    def show_track_options(self, track_id, title, filepath):
+        box = MDBoxLayout(orientation="vertical", adaptive_height=True, spacing="8dp")
+        box.add_widget(MDFlatButton(
+            text="Add to Playlist",
+            on_release=lambda x: (self.dialog.dismiss(), self.show_add_dialog(track_id)),
+        ))
+        box.add_widget(MDFlatButton(
+            text="Delete Song",
+            theme_text_color="Error",
+            on_release=lambda x: self.confirm_delete_track(track_id, filepath),
+        ))
+        self.dialog = MDDialog(title=title, type="custom", content_cls=box)
+        self.dialog.open()
 
-def add_to_playlist(pid, tid):
-    db("INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id) VALUES (?, ?)", (pid, tid), commit=True)
+    def confirm_delete_track(self, track_id, filepath):
+        self.backend.delete_track(track_id, filepath)
+        self.dialog.dismiss()
+        self.load_library()
 
-
-def remove_from_playlist(pid, tid):
-    db("DELETE FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?", (pid, tid), commit=True)
-
-
-def delete_track(tid):
-    rows = db("SELECT filepath FROM tracks WHERE id = ?", (tid,))
-    db("DELETE FROM playlist_tracks WHERE track_id = ?", (tid,), commit=True)
-    db("DELETE FROM tracks WHERE id = ?", (tid,), commit=True)
-    if rows and rows[0][0] and os.path.exists(rows[0][0]):
-        os.remove(rows[0][0])
-
-
-def get_filepath(tid):
-    rows = db("SELECT filepath FROM tracks WHERE id = ?", (tid,))
-    return rows[0][0] if rows else None
-
-
-# ------------------------------------------------------- search / download
-def search(query):
-    opts = {"quiet": True, "extract_flat": True, "skip_download": True}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"ytsearch10:{query}", download=False)
-    out = []
-    for e in info.get("entries", []):
-        vid = e.get("id")
-        out.append({
-            "title": e.get("title") or "Unknown",
-            "artist": e.get("uploader") or e.get("channel") or "Unknown",
-            "duration": int(e.get("duration") or 180),
-            "url": e.get("url") or f"https://www.youtube.com/watch?v={vid}",
-        })
-    return out
-
-
-class Quiet:
-    def debug(self, m): pass
-    def warning(self, m): print(f"[yt-dlp warning] {m}")
-    def error(self, m): print(f"[yt-dlp error] {m}")
-
-
-def start_download(url, title, artist, duration):
-    job_id = uuid.uuid4().hex[:8]
-    JOBS[job_id] = {"title": title, "status": "downloading", "progress": 3, "error": ""}
-
-    def worker():
-        def hook(d):
-            if d["status"] == "downloading":
-                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 1
-                JOBS[job_id]["progress"] = max(3, min(95, int(d.get("downloaded_bytes", 0) / total * 100)))
-
-        opts = {
-            "format": "bestaudio/best" if HAS_FFMPEG else "bestaudio[ext=m4a]/bestaudio",
-            "outtmpl": os.path.join(MUSIC_DIR, "%(id)s.%(ext)s"),
-            "quiet": True,
-            "no_warnings": True,
-            "logger": Quiet(),
-            "progress_hooks": [hook],
-        }
-        if HAS_FFMPEG:
-            opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}]
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                if HAS_FFMPEG:
-                    filepath = os.path.join(MUSIC_DIR, f"{info['id']}.mp3")
-                else:
-                    filepath = (info.get("requested_downloads") or [{}])[0].get("filepath") or ydl.prepare_filename(info)
-                dur = int(info.get("duration") or duration)
-            db("INSERT OR IGNORE INTO tracks (title, artist, filepath, duration) VALUES (?, ?, ?, ?)",
-               (title, artist, filepath, dur), commit=True)
-            JOBS[job_id].update(status="done", progress=100)
-        except Exception as e:
-            JOBS[job_id].update(status="error", error=str(e)[:200])
-
-    threading.Thread(target=worker, daemon=True).start()
-    return job_id
-
-
-# --------------------------------------------------------------- web server
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, *a):
-        pass
-
-    def send_json(self, obj, code=200):
-        body = json.dumps(obj).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def read_json(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        return json.loads(self.rfile.read(n) or b"{}") if n else {}
-
-    def do_GET(self):
-        u = urlparse(self.path)
-        p = u.path
-        try:
-            if p == "/":
-                body = PAGE.encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            elif p == "/api/library":
-                self.send_json(get_library())
-            elif p == "/api/playlists":
-                self.send_json(get_playlists())
-            elif m := re.fullmatch(r"/api/playlist/(\d+)", p):
-                self.send_json(get_playlist_tracks(int(m.group(1))))
-            elif p == "/api/search":
-                q = (parse_qs(u.query).get("q") or [""])[0].strip()
-                self.send_json(search(q) if q else [])
-            elif p == "/api/jobs":
-                self.send_json(JOBS)
-            elif m := re.fullmatch(r"/audio/(\d+)", p):
-                self.serve_audio(int(m.group(1)))
-            else:
-                self.send_json({"error": "not found"}, 404)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception as e:
-            try:
-                self.send_json({"error": str(e)}, 500)
-            except Exception:
-                pass
-
-    def do_POST(self):
-        p = urlparse(self.path).path
-        try:
-            data = self.read_json()
-            if p == "/api/playlist":
-                create_playlist(data.get("name", ""))
-                self.send_json({"ok": True})
-            elif m := re.fullmatch(r"/api/playlist/(\d+)/add", p):
-                add_to_playlist(int(m.group(1)), int(data["track_id"]))
-                self.send_json({"ok": True})
-            elif m := re.fullmatch(r"/api/playlist/(\d+)/remove", p):
-                remove_from_playlist(int(m.group(1)), int(data["track_id"]))
-                self.send_json({"ok": True})
-            elif p == "/api/download":
-                jid = start_download(data["url"], data.get("title", "Unknown"), data.get("artist", "Unknown"), int(data.get("duration") or 180))
-                self.send_json({"job": jid})
-            else:
-                self.send_json({"error": "not found"}, 404)
-        except Exception as e:
-            self.send_json({"error": str(e)}, 500)
-
-    def do_DELETE(self):
-        p = urlparse(self.path).path
-        try:
-            if m := re.fullmatch(r"/api/playlist/(\d+)", p):
-                delete_playlist(int(m.group(1)))
-            elif m := re.fullmatch(r"/api/track/(\d+)", p):
-                delete_track(int(m.group(1)))
-            else:
-                return self.send_json({"error": "not found"}, 404)
-            self.send_json({"ok": True})
-        except Exception as e:
-            self.send_json({"error": str(e)}, 500)
-
-    def serve_audio(self, tid):
-        path = get_filepath(tid)
-        if not path or not os.path.exists(path):
-            return self.send_json({"error": "missing file"}, 404)
-        size = os.path.getsize(path)
-        ctype = mimetypes.guess_type(path)[0] or "audio/mpeg"
-        start, end, code = 0, size - 1, 200
-        rng = self.headers.get("Range")
-        if rng and (m := re.match(r"bytes=(\d*)-(\d*)", rng)):
-            if m.group(1):
-                start = int(m.group(1))
-                if m.group(2):
-                    end = min(int(m.group(2)), size - 1)
-            elif m.group(2):
-                start = max(size - int(m.group(2)), 0)
-            code = 206
-        if start > end or start >= size:
-            self.send_response(416)
-            self.send_header("Content-Range", f"bytes */{size}")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+    def show_add_dialog(self, track_id):
+        playlists = self.backend.get_playlists()
+        if not playlists:
+            self.status_label.text = "Create a playlist first!"
             return
-        length = end - start + 1
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(length))
-        if code == 206:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        self.end_headers()
-        with open(path, "rb") as f:
-            f.seek(start)
-            left = length
-            while left > 0:
-                chunk = f.read(min(64 * 1024, left))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                left -= len(chunk)
+        box = MDBoxLayout(orientation="vertical", adaptive_height=True)
+        for pid, name in playlists:
+            box.add_widget(MDFlatButton(text=name, on_release=lambda x, p=pid: self._add_to_pl(p, track_id)))
+        self.dialog = MDDialog(title="Add to Playlist", type="custom", content_cls=box)
+        self.dialog.open()
+
+    def load_playlists(self):
+        self.pl_title_label.text = "Your Playlists"
+        self.back_pl_btn.opacity = 0
+        self.back_pl_btn.disabled = True
+        self.playlist_list.clear_widgets()
+        for pid, name in self.backend.get_playlists():
+            item = OneLineAvatarIconListItem(
+                text=name,
+                on_release=lambda x, p=pid, n=name: self.open_playlist(p, n),
+            )
+            item.add_widget(IconLeftWidget(icon="playlist-music"))
+            del_btn = IconRightWidget(
+                icon="delete-outline",
+                on_release=lambda x, p=pid: self.confirm_delete_playlist(p),
+            )
+            item.add_widget(del_btn)
+            self.playlist_list.add_widget(item)
+
+    def confirm_delete_playlist(self, playlist_id):
+        self.backend.delete_playlist(playlist_id)
+        self.load_playlists()
 
 
-# ----------------------------------------------------------------- web page
-PAGE = r"""<!DOCTYPE html>
-<html lang="en"><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#121212">
-<title>Offline Music</title>
-<style>
-:root{--bg:#121212;--card:#1e1e1e;--teal:#26a69a;--txt:#eee;--dim:#9a9a9a}
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{height:100%;margin:0;background:var(--bg);color:var(--txt);font-family:system-ui,sans-serif}
-body{display:flex;flex-direction:column;max-width:900px;margin:0 auto}
-nav{display:flex;background:var(--card)}
-nav button{flex:1;padding:14px;background:none;border:0;border-bottom:3px solid transparent;color:var(--dim);font-size:15px}
-nav button.on{color:var(--teal);border-color:var(--teal)}
-main{flex:1;overflow-y:auto;padding:8px 12px}
-.row{display:flex;align-items:center;gap:8px;padding:10px 4px;border-bottom:1px solid #2a2a2a}
-.row .t{flex:1;min-width:0;cursor:pointer}
-.row .t b,.row .t small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.row .t small{color:var(--dim)}
-button.ic{background:none;border:0;color:var(--txt);font-size:22px;padding:8px 10px;border-radius:50%}
-button.ic.tog{opacity:.35}
-button.ic.tog.active{opacity:1;background:var(--teal);box-shadow:0 0 0 2px var(--teal)}
-button.pill{background:var(--teal);color:#000;border:0;border-radius:6px;padding:10px 14px;font-weight:600}
-input[type=text]{flex:1;min-width:0;padding:12px;border-radius:6px;border:1px solid #444;background:#1a1a1a;color:var(--txt);font-size:16px}
-.bar{display:flex;gap:8px;align-items:center;margin:6px 0}
-.dim{color:var(--dim);font-size:13px}
-progress{width:100%;height:4px;accent-color:var(--teal)}
-#player{background:#1f1f1f;padding:8px 14px calc(8px + env(safe-area-inset-bottom))}
-#np{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;height:24px}
-.sl{display:flex;align-items:center;gap:8px}
-.sl input{flex:1;accent-color:var(--teal)}
-.ctl{display:flex;justify-content:center;gap:18px}
-#modal{position:fixed;inset:0;background:#000a;display:none;align-items:center;justify-content:center}
-#modal .box{background:var(--card);padding:16px;border-radius:10px;min-width:260px;max-width:90vw;display:flex;flex-direction:column;gap:8px}
-#modal button{padding:12px;border:0;border-radius:6px;background:#333;color:var(--txt);font-size:15px}
-#modal button.bad{color:#f66}
-</style></head><body>
-<nav>
-  <button id="n0" class="on">Library</button>
-  <button id="n1">Playlists</button>
-  <button id="n2">Search</button>
-</nav>
-<main id="main"></main>
-<div id="player">
-  <div id="np">No track selected</div>
-  <div class="sl"><span id="el" class="dim">0:00</span><input id="seek" type="range" min="0" max="100" value="0" step="1"><span id="tot" class="dim">0:00</span></div>
-  <div class="ctl">
-    <button class="ic tog" id="rep">🔁</button>
-    <button class="ic" id="prev">⏮</button>
-    <button class="ic" id="pp">▶️</button>
-    <button class="ic" id="next">⏭</button>
-    <button class="ic tog" id="shuf">🔀</button>
-  </div>
-</div>
-<div id="modal"><div class="box" id="mbox"></div></div>
-<audio id="au" preload="auto"></audio>
+    def show_create_playlist_dialog(self, *args):
+        field = MDTextField(hint_text="Playlist name")
+        self.dialog = MDDialog(title="New Playlist", type="custom", content_cls=field, buttons=[
+            MDFlatButton(text="CANCEL", on_release=lambda x: self.dialog.dismiss()),
+            MDRaisedButton(text="CREATE", on_release=lambda x: self._create_pl(field.text)),
+        ])
+        self.dialog.open()
 
-<script>
-const $ = s => document.querySelector(s);
-const au = $('#au');
-function h(tag, attrs = {}, ...kids) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k.startsWith('on')) e[k] = v; else if (k === 'class') e.className = v; else e.setAttribute(k, v);
-  }
-  for (const c of kids) e.append(c);
-  return e;
-}
-async function api(path, method = 'GET', body) {
-  const r = await fetch(path, {method, headers: {'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined});
-  return r.json();
-}
-const fmt = s => { s = Math.max(0, Math.floor(s || 0)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+    def _create_pl(self, name):
+        self.backend.create_playlist(name)
+        self.load_playlists()
+        self.dialog.dismiss()
 
-let tab = 0, plOpen = null, queue = [], base = [], idx = -1, shuffle = false, repeat = false, seeking = false;
-let searchResults = [], searchMsg = 'Ready.', jobsTimer = null;
-const turns = new Map(); // track id -> songs since it last played
+    
+    def open_playlist(self, pid, name):
+        self.pl_title_label.text = name
+        self.back_pl_btn.opacity = 1
+        self.back_pl_btn.disabled = False
+        self.playlist_list.clear_widgets()
+        tracks = self.backend.get_playlist_tracks(pid)
+        for idx, (tid, title, artist, filepath, dur) in enumerate(tracks):
+            item = TwoLineAvatarIconListItem(text=title, secondary_text=artist or "Offline", on_release=lambda x, q=tracks, i=idx: self.start_queue(q, i))
+            item.add_widget(IconLeftWidget(icon="music"))
+            self.playlist_list.add_widget(item)
 
-// ---------- modal
-function modal(title, buttons) {
-  const box = $('#mbox'); box.innerHTML = '';
-  box.append(h('b', {}, title));
-  for (const [label, fn, bad] of buttons) box.append(h('button', {class: bad ? 'bad' : '', onclick: () => { closeModal(); fn && fn(); }}, label));
-  $('#modal').style.display = 'flex';
-}
-function closeModal() { $('#modal').style.display = 'none'; }
-$('#modal').onclick = e => { if (e.target.id === 'modal') closeModal(); };
+    
 
-// ---------- tabs
-[0, 1, 2].forEach(i => $('#n' + i).onclick = () => { tab = i; render(); });
-async function render() {
-  [0, 1, 2].forEach(i => $('#n' + i).classList.toggle('on', i === tab));
-  const m = $('#main'); m.innerHTML = '';
-  if (tab === 0) await renderLibrary(m); else if (tab === 1) await renderPlaylists(m); else renderSearch(m);
-}
+    def _add_to_pl(self, pid, tid):
+        self.backend.add_to_playlist(pid, tid)
+        self.dialog.dismiss()
 
-function trackRow(list, i, opts = {}) {
-  const t = list[i];
-  return h('div', {class: 'row'},
-    h('div', {class: 't', onclick: () => startQueue(list, i)}, h('b', {}, t.title), h('small', {}, t.artist)),
-    h('button', {class: 'ic', onclick: () => trackMenu(t, opts)}, '⋮'));
-}
+    # Search the external catalog in the background and update the status label so the user
+    # knows the app is active instead of appearing frozen while results are loading.
+    def start_search(self, *args):
+        q = self.search_input.text.strip()
+        if q:
+            self.status_label.text = f"Searching '{q}'..."
+            self.search_list.clear_widgets()
+            self.backend.search_async(q, self._on_search_ok, lambda e: setattr(self.status_label, "text", f"Error: {e}"))
 
-function trackMenu(t, opts) {
-  const b = [['Add to Playlist', () => addDialog(t.id)]];
-  if (opts.plId) b.push(['Remove from this playlist', async () => { await api(`/api/playlist/${opts.plId}/remove`, 'POST', {track_id: t.id}); render(); }]);
-  b.push(['Delete Song', async () => { await api('/api/track/' + t.id, 'DELETE'); render(); }, true]);
-  b.push(['Cancel']);
-  modal(t.title, b);
-}
+    def _on_search_ok(self, results):
+        self.status_label.text = f"Found {len(results)} tracks."
+        for entry in results:
+            title = entry.get("title", "Unknown")
+            artist = entry.get("uploader", "Unknown")
+            dur = int(entry.get("duration") or 180)
+            url = entry.get("url") or f"https://youtube.com{entry.get('id')}"
+            item = TwoLineAvatarIconListItem(text=title, secondary_text=artist)
+            item.add_widget(IconRightWidget(icon="download", on_release=lambda x, u=url, t=title, a=artist, d=dur: self.start_download(u, t, a, d)))
+            self.search_list.add_widget(item)
 
-async function addDialog(tid) {
-  const pls = await api('/api/playlists');
-  if (!pls.length) { searchMsg = 'Create a playlist first!'; return modal('Create a playlist first!', [['OK']]); }
-  modal('Add to Playlist', [...pls.map(p => [p.name, () => api(`/api/playlist/${p.id}/add`, 'POST', {track_id: t_id(tid)})]), ['Cancel']]);
-}
-const t_id = x => x;
+    # The actual YouTube download happens off-thread, while this method only triggers the
+    # action and keeps the UI progress bar and status text updated as the job runs.
+    def start_download(self, url, title, artist, dur):
+        self.status_label.text = f"Downloading: {title}..."
+        self.progress_bar.value = 5
+        self.backend.download_async(url, title, artist, dur, lambda p: setattr(self.progress_bar, "value", p), self._on_dl_ok, lambda e: setattr(self.status_label, "text", f"Failed: {e}"))
 
-async function renderLibrary(m) {
-  const lib = await api('/api/library');
-  if (!lib.length) m.append(h('p', {class: 'dim'}, 'No songs yet. Use the Search tab to download some.'));
-  lib.forEach((_, i) => m.append(trackRow(lib, i)));
-}
+    def _on_dl_ok(self, title):
+        self.progress_bar.value = 100
+        self.status_label.text = f"Saved: {title}"
+        self.load_library()
 
-async function renderPlaylists(m) {
-  if (plOpen) {
-    const top = h('div', {class: 'bar'}, h('button', {class: 'ic', onclick: () => { plOpen = null; render(); }}, '←'), h('b', {style: 'flex:1'}, plOpen.name));
-    m.append(top);
-    const tr = await api('/api/playlist/' + plOpen.id);
-    if (!tr.length) m.append(h('p', {class: 'dim'}, 'Empty playlist. Add songs from the Library tab.'));
-    tr.forEach((_, i) => m.append(trackRow(tr, i, {plId: plOpen.id})));
-    return;
-  }
-  m.append(h('div', {class: 'bar'}, h('b', {style: 'flex:1'}, 'Your Playlists'), h('button', {class: 'pill', onclick: newPlaylist}, '+ New')));
-  const pls = await api('/api/playlists');
-  pls.forEach(p => m.append(h('div', {class: 'row'},
-    h('div', {class: 't', onclick: () => { plOpen = p; render(); }}, h('b', {}, '🎵 ' + p.name)),
-    h('button', {class: 'ic', onclick: () => modal('Delete "' + p.name + '"?', [['Delete', async () => { await api('/api/playlist/' + p.id, 'DELETE'); render(); }, true], ['Cancel']])}, '🗑'))));
-}
+    def start_queue(self, queue, index):
+        self.queue = queue
+        self.current_index = index
+        self.play_current()
 
-function newPlaylist() {
-  const name = prompt('Playlist name');
-  if (name) api('/api/playlist', 'POST', {name}).then(render);
-}
+    # Load the selected track into the player, update the labels and seek slider to match the
+    # new song, and delegate playback to the platform-specific audio backend.
+    def play_current(self):
+        if not (0 <= self.current_index < len(self.queue)):
+            return
+        tid, title, artist, filepath, duration = self.queue[self.current_index]
+        self.now_playing_label.text = f"{title} - {artist}"
+        self.track_duration = max(duration, 1)
+        self.seek_offset = 0
+        self.time_total_lbl.text = self.format_time(self.track_duration)
+        self.seek_slider.max = self.track_duration
+        self.seek_slider.value = 0
+        self.is_playing = True
+        self.play_pause_btn.icon = "pause-circle"
 
-// ---------- search / download
-function renderSearch(m) {
-  const inp = h('input', {type: 'text', id: 'q', placeholder: 'Song or artist...'});
-  const go = () => doSearch(inp.value);
-  inp.onkeydown = e => { if (e.key === 'Enter') go(); };
-  m.append(h('div', {class: 'bar'}, inp, h('button', {class: 'pill', onclick: go}, 'Search')));
-  m.append(h('div', {class: 'dim', id: 'status'}, searchMsg), h('progress', {id: 'prog', value: '0', max: '100'}));
-  searchResults.forEach(r => m.append(h('div', {class: 'row'},
-    h('div', {class: 't'}, h('b', {}, r.title), h('small', {}, r.artist)),
-    h('button', {class: 'ic', onclick: () => download(r)}, '⬇'))));
-}
-function setStatus(s) { searchMsg = s; const e = $('#status'); if (e) e.textContent = s; }
-async function doSearch(q) {
-  q = q.trim(); if (!q) return;
-  setStatus(`Searching '${q}'...`); searchResults = []; render2();
-  const r = await api('/api/search?q=' + encodeURIComponent(q));
-  if (r.error) return setStatus('Error: ' + r.error);
-  searchResults = r; setStatus(`Found ${r.length} tracks.`); render2(q);
-}
-function render2(q) { if (tab === 2) { render().then(() => { if (q) $('#q').value = q; }); } }
-async function download(r) {
-  setStatus('Downloading: ' + r.title + '...');
-  const res = await api('/api/download', 'POST', r);
-  if (res.error) return setStatus('Failed: ' + res.error);
-  pollJobs();
-}
-function pollJobs() {
-  if (jobsTimer) return;
-  jobsTimer = setInterval(async () => {
-    const jobs = await api('/api/jobs');
-    const active = Object.values(jobs).filter(j => j.status === 'downloading');
-    const p = $('#prog');
-    if (active.length) {
-      if (p) p.value = active[0].progress;
-      setStatus('Downloading: ' + active[0].title + '... ' + active[0].progress + '%');
-      return;
-    }
-    clearInterval(jobsTimer); jobsTimer = null;
-    const err = Object.values(jobs).find(j => j.status === 'error');
-    if (p) p.value = 100;
-    setStatus(err ? 'Failed: ' + err.error : 'Download finished. Check the Library tab.');
-    for (const k of Object.keys(jobs)) { /* keep list tidy server-side on restart */ }
-  }, 1000);
-}
+        if platform == "android":
+            from jnius import autoclass
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            service = autoclass("org.musicapp.offlineplayer.ServiceMusicservice")
+            service.start(PythonActivity.mActivity, json.dumps({"filepath": filepath, "title": title, "artist": artist}))
+        else:
+            pygame.mixer.music.load(filepath)
+            pygame.mixer.music.play()
 
-// ---------- queue / shuffle
-function weight(t) {
-  const n = turns.has(t.id) ? turns.get(t.id) : 10;
-  const r = (a, b) => a + Math.random() * (b - a);
-  return n === 0 ? 0 : n === 1 ? r(50, 150) : n === 2 ? r(300, 500) : r(800, 1000);
-}
-function buildQueue(list) {
-  if (!shuffle) return [...list];
-  const pool = list.map(t => ({t, w: weight(t)})), out = [];
-  while (pool.length) {
-    const sum = pool.reduce((a, b) => a + b.w, 0);
-    let i = 0;
-    if (sum <= 0) i = Math.floor(Math.random() * pool.length);
-    else { let r = Math.random() * sum; while (i < pool.length - 1 && r >= pool[i].w) { r -= pool[i].w; i++; } }
-    out.push(pool[i].t); pool.splice(i, 1);
-  }
-  return out;
-}
-function startQueue(list, i) {
-  base = [...list];
-  const chosen = base[i];
-  queue = buildQueue(base);
-  idx = Math.max(0, queue.findIndex(t => t.id === chosen.id));
-  playCurrent();
-}
-function playCurrent() {
-  if (idx < 0 || idx >= queue.length) return;
-  const t = queue[idx];
-  for (const k of turns.keys()) turns.set(k, turns.get(k) + 1);
-  turns.set(t.id, 0);
-  au.src = '/audio/' + t.id;
-  au.play().catch(() => {});
-  $('#np').textContent = t.title + ' - ' + t.artist;
-  if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({title: t.title, artist: t.artist, album: 'Offline Music'});
-}
-function next() {
-  if (!queue.length) return;
-  if (repeat) { au.currentTime = 0; au.play(); return; }
-  idx++;
-  if (idx >= queue.length) { idx = 0; if (shuffle) queue = buildQueue(base); } // new weighted order each lap
-  playCurrent();
-}
-function prev() {
-  if (!queue.length) return;
-  if (repeat || au.currentTime > 3) { au.currentTime = 0; au.play(); return; }
-  idx = (idx - 1 + queue.length) % queue.length; playCurrent();
-}
-function toggle() {
-  if (idx < 0) return;
-  au.paused ? au.play() : au.pause();
-}
+    def play_next(self):
+        if self.queue:
+            self.current_index = (self.current_index + 1) % len(self.queue)
+            self.play_current()
 
-$('#next').onclick = next; $('#prev').onclick = prev; $('#pp').onclick = toggle;
-$('#rep').onclick = () => { repeat = !repeat; $('#rep').classList.toggle('active', repeat); };
-$('#shuf').onclick = () => {
-  shuffle = !shuffle; $('#shuf').classList.toggle('active', shuffle);
-  if (!base.length) return;
-  const cur = queue[idx];
-  queue = buildQueue(base);
-  if (cur) {
-    const j = queue.findIndex(t => t.id === cur.id);
-    if (shuffle) { if (j > 0) { queue.splice(j, 1); queue.unshift(cur); } idx = 0; } // current song first, rest weighted-shuffled
-    else idx = Math.max(0, j); // back to normal order, keep your place
-  }
-};
-au.onended = next;
-au.onplay = () => { $('#pp').textContent = '⏸'; if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'; };
-au.onpause = () => { $('#pp').textContent = '▶️'; if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'; };
-au.onloadedmetadata = () => { $('#seek').max = Math.floor(au.duration || 100); $('#tot').textContent = fmt(au.duration); };
-au.ontimeupdate = () => {
-  if (!seeking) { $('#seek').value = Math.floor(au.currentTime); $('#el').textContent = fmt(au.currentTime); }
-  if ('mediaSession' in navigator && isFinite(au.duration)) {
-    try { navigator.mediaSession.setPositionState({duration: au.duration, position: au.currentTime, playbackRate: 1}); } catch (e) {}
-  }
-};
-const sk = $('#seek');
-sk.oninput = () => { seeking = true; $('#el').textContent = fmt(sk.value); };
-sk.onchange = () => { au.currentTime = +sk.value; seeking = false; };
+    def play_prev(self):
+        if self.queue:
+            self.current_index = (self.current_index - 1) % len(self.queue)
+            self.play_current()
 
-if ('mediaSession' in navigator) {
-  const ms = navigator.mediaSession;
-  ms.setActionHandler('play', () => au.play());
-  ms.setActionHandler('pause', () => au.pause());
-  ms.setActionHandler('nexttrack', next);
-  ms.setActionHandler('previoustrack', prev);
-  ms.setActionHandler('seekto', d => { au.currentTime = d.seekTime; });
-}
+    def toggle_playback(self, *args):
+        if self.current_index < 0:
+            return
+        self.is_playing = not self.is_playing
+        self.play_pause_btn.icon = "pause-circle" if self.is_playing else "play-circle"
+        if platform == "android":
+            self.osc_client.send_message(b"/toggle", [])
+        else:
+            pygame.mixer.music.unpause() if self.is_playing else pygame.mixer.music.pause()
 
-render();
-</script>
-</body></html>
-"""
+    def on_slider_down(self, slider, touch):
+        if slider.collide_point(*touch.pos):
+            self.is_seeking = True
 
+    def on_slider_up(self, slider, touch):
+        if self.is_seeking:
+            self.is_seeking = False
+            sec = int(slider.value)
+            if platform == "android":
+                self.osc_client.send_message(b"/seek", [sec * 1000])
+            else:
+                self.seek_offset = sec
+                pygame.mixer.music.play(start=sec)
 
-def main():
-    init_db()
-    print(f"Offline Music running.  Open  http://localhost:{PORT}  in Chrome.")
-    print(f"Songs are stored in {MUSIC_DIR}")
-    if not HAS_FFMPEG:
-        print("Note: ffmpeg not found (pkg install ffmpeg). Downloads will be saved as m4a instead of mp3.")
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        print("\nStopped.")
+    def on_service_progress(self, pos_ms, dur_ms):
+        def update(dt):
+            if not self.is_seeking and dur_ms > 0:
+                sec, dur = pos_ms // 1000, dur_ms // 1000
+                self.seek_slider.max = dur
+                self.seek_slider.value = sec
+                self.time_elapsed_lbl.text = self.format_time(sec)
+                self.time_total_lbl.text = self.format_time(dur)
+        Clock.schedule_once(update)
+
+    def update_pc_progress(self, dt):
+        if self.is_playing and not self.is_seeking and pygame.mixer.music.get_busy():
+            pos = self.seek_offset + (pygame.mixer.music.get_pos() // 1000)
+            if pos >= 0:
+                self.seek_slider.value = min(pos, self.track_duration)
+                self.time_elapsed_lbl.text = self.format_time(pos)
+
+    def format_time(self, seconds):
+        m, s = divmod(int(seconds), 60)
+        return f"{m}:{s:02d}"
 
 
 if __name__ == "__main__":
-    main()
+    MusicApp().run()
